@@ -42,7 +42,8 @@
     Access token with repository-creation rights on the forge under test (GitHub: 'repo';
     Forgejo/Gitea: write:user + write:repository). If not provided, the script checks the
     QUE_TEST_TOKEN environment variable, or prompts securely and saves the token to that
-    session variable for this PowerShell session. -Token is accepted as an alias.
+    session variable for this PowerShell session. Before prompting it uses the token git stores
+    for the forge host (Windows Credential Manager), if there is one. -Token is accepted as an alias.
 
 .PARAMETER ForgeHost
     Forge under test: github.com (default) or a Forgejo/Gitea hostname. Also read from the
@@ -991,6 +992,24 @@ if (-not $Token) {
         Write-Host "Using forge token from environment variable QUE_TEST_TOKEN" -ForegroundColor Gray
     }
     else {
+        # Fall back to the token git already stores for this forge (Windows Credential Manager), without prompting
+        $PromptEnv = @{ GIT_TERMINAL_PROMPT = $env:GIT_TERMINAL_PROMPT; GCM_INTERACTIVE = $env:GCM_INTERACTIVE }
+        $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
+        try {
+            $CredLines = @("protocol=https`nhost=$($script:TestForgeHost)`n`n" | & git credential fill 2>$null)
+            $StoredToken = ($CredLines | Where-Object { $_ -like 'password=*' } | Select-Object -First 1) -replace '^password=', ''
+            if ($LASTEXITCODE -eq 0 -and $StoredToken) {
+                $Token = $StoredToken
+                Write-Host "Using the forge token git stores for $($script:TestForgeHost)" -ForegroundColor Gray
+            }
+        }
+        catch { }
+        finally {
+            $env:GIT_TERMINAL_PROMPT = $PromptEnv.GIT_TERMINAL_PROMPT; $env:GCM_INTERACTIVE = $PromptEnv.GCM_INTERACTIVE
+            $StoredToken = $null; $CredLines = $null
+        }
+    }
+    if (-not $Token) {
         if ($script:NonInteractive) {
             Write-TestFailure "forge token must be provided using -Token or QUE_TEST_TOKEN when running in non-interactive mode" -ExitCode 3
         }
