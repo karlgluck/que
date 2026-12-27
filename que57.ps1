@@ -1151,14 +1151,46 @@ function Test-NetFx3Enabled {
 
 function Get-UnrealEngineInstallDirectory {
     # Returns the install directory of a launcher-installed engine version (e.g. "5.7"), or $null.
-    # The Epic Games Launcher records every install in %ProgramData%\Epic\UnrealEngineLauncher\LauncherInstalled.dat
-    # (the same list UnrealVersionSelector reads); it does not reliably write per-version registry keys.
+    # The current Epic Games Launcher keeps an append-only installations.jsonl in its app data folder and registers
+    # engines per user under HKCU\SOFTWARE\Epic Games\Unreal Engine\Builds; the older launcher wrote
+    # %ProgramData%\Epic\UnrealEngineLauncher\LauncherInstalled.dat and sometimes an HKLM key. Sources are tried in
+    # that order (new list, HKCU Builds, HKLM, old list), and the first one whose folder holds Engine\ wins.
     param([string]$EngineVersion)
+    $Candidates = New-Object System.Collections.Generic.List[string]
+    # 1. New launcher: installations.jsonl (line 1 is a header; the last line per installationId is its current state)
+    $EglDataPath = (Get-ItemProperty -Path 'HKCU:\SOFTWARE\Epic Games\EpicGamesLauncher' -Name AppDataPath -ErrorAction SilentlyContinue).AppDataPath
+    if (-not $EglDataPath) { $EglDataPath = Join-Path $env:LOCALAPPDATA 'com.epicgames.eglv2' }
+    $JsonlPath = Join-Path $EglDataPath 'installations.jsonl'
+    if (Test-Path -LiteralPath $JsonlPath) {
+        $LatestById = @{}
+        foreach ($JsonLine in (Get-Content -LiteralPath $JsonlPath -Encoding UTF8)) {
+            if (-not $JsonLine.Trim()) { continue }
+            try { $Record = $JsonLine | ConvertFrom-Json } catch { continue }
+            if ($Record.installationId) { $LatestById[$Record.installationId] = $Record }
+        }
+        foreach ($Record in $LatestById.Values) {
+            if ($Record.artifactId -eq "UE_$EngineVersion" -and $Record.complete -eq $true -and $Record.dir) { $Candidates.Add([string]$Record.dir) }
+        }
+    }
+    # 2. Per-user engine registrations (UnrealVersionSelector, new launcher)
+    $BuildsDir = (Get-ItemProperty -Path 'HKCU:\SOFTWARE\Epic Games\Unreal Engine\Builds' -Name $EngineVersion -ErrorAction SilentlyContinue).$EngineVersion
+    if ($BuildsDir) { $Candidates.Add([string]$BuildsDir) }
+    # 3. Old launcher's machine-wide registry key
+    $HklmDir = (Get-ItemProperty -Path "HKLM:\SOFTWARE\EpicGames\Unreal Engine\$EngineVersion" -Name InstalledDirectory -ErrorAction SilentlyContinue).InstalledDirectory
+    if ($HklmDir) { $Candidates.Add([string]$HklmDir) }
+    # 4. Old launcher's install list
     $ManifestPath = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Epic\UnrealEngineLauncher\LauncherInstalled.dat'
-    if (-not (Test-Path $ManifestPath)) { return $null }
-    try { $Manifest = Get-Content $ManifestPath -Raw | ConvertFrom-Json } catch { return $null }
-    $Entry = @($Manifest.InstallationList) | Where-Object { $_.AppName -eq "UE_$EngineVersion" -and $_.InstallLocation -and (Test-Path (Join-Path $_.InstallLocation 'Engine')) } | Select-Object -First 1
-    if ($Entry) { return $Entry.InstallLocation }
+    if (Test-Path $ManifestPath) {
+        try {
+            $Manifest = Get-Content $ManifestPath -Raw | ConvertFrom-Json
+            foreach ($Entry in @($Manifest.InstallationList)) {
+                if ($Entry.AppName -eq "UE_$EngineVersion" -and $Entry.InstallLocation) { $Candidates.Add([string]$Entry.InstallLocation) }
+            }
+        } catch { }
+    }
+    foreach ($Candidate in $Candidates) {
+        if (Test-Path -LiteralPath (Join-Path $Candidate 'Engine')) { return $Candidate.TrimEnd('\') }
+    }
     return $null
 }
 
