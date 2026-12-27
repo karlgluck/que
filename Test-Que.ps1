@@ -1309,7 +1309,7 @@ try {
             'Test-IsAdmin', 'Install-NetFx3WithElevation', 'Sync-WingetPackage',
             'Get-UserSelectionIndex', 'Get-EpicGamesLauncherExecutable', 'Get-UnrealEngineInstallDirectory',
             'Get-SyncThingExecutable', 'Ensure-SyncThingRunning', 'Invoke-WithLfsSkip', 'Get-QueLfsPointerFiles', 'Sync-QueLfsFiles',
-            'Configure-SyncThingFolders', 'Update-SyncThingDevices', 'Get-QueSyncThingPeerState', 'Get-QueSyncThingAcceptWaitSeconds', 'Wait-QueSyncThingAccept', 'Write-GitConfigFiles',
+            'Configure-SyncThingFolders', 'Update-SyncThingDevices', 'Get-QueSyncThingInfo', 'Get-QueSyncThingDevicesFromScript', 'Sync-QueSyncThingDevicesAfterMerge', 'Get-QueSyncThingPeerState', 'Get-QueSyncThingAcceptWaitSeconds', 'Wait-QueSyncThingAccept', 'Write-GitConfigFiles',
             'Write-UEGitConfigFiles', 'Install-AllDependencies', 'New-QueRepoScript',
             'Ensure-QueCloneOnWorkBranch', 'Resolve-QueCloneName', 'Get-QueLogin', 'Get-QueDefaultWorkBranch',
             'Initialize-QueForgeConfig', 'Get-QueCloneUrl', 'Import-QueWorkspaceForge', 'Expand-QueReadme', 'Write-QueTokenError',
@@ -1572,7 +1572,8 @@ try {
 
         Push-Location $Workspace1ClonePath
 
-        Invoke-QueViaShortcut -CloneRoot $Workspace1ClonePath -QueCommand "update" | Out-Null
+        # 'que update' applies device IDs the merge brought in, so workspace 2 is usually added here rather than at the next launch
+        $UpdateOutputString = (@((Invoke-QueViaShortcut -CloneRoot $Workspace1ClonePath -QueCommand "update").Output) | ForEach-Object { "$_" }) -join "`n"
         Write-TestSuccess "Updated workspace 1 via 'que update'"
 
         # Verify the que script was updated
@@ -1627,16 +1628,16 @@ try {
         Write-Host "`nStep 6.6: Verifying SyncThing peer addition and folder sharing" -ForegroundColor Cyan
 
         # Look for specific messages in the launch output
-        $LaunchOutputString = $LaunchOutput -join "`n"
+        $LaunchOutputString = ($LaunchOutput -join "`n") + "`n" + $UpdateOutputString
 
-        if ($LaunchOutputString -match "Adding SyncThing peer") {
-            Write-TestSuccess "Detected peer addition in launch output"
+        if ($LaunchOutputString -match "Adding SyncThing peer|Accepting teammate's new SyncThing device") {
+            Write-TestSuccess "Detected peer addition in update or launch output"
         } else {
             Write-Host "No peer addition detected. Peer may already be configured." -ForegroundColor Yellow
         }
 
         if ($LaunchOutputString -match "Sharing.*folder with peer") {
-            Write-TestSuccess "Detected folder sharing in launch output"
+            Write-TestSuccess "Detected folder sharing in update or launch output"
         } else {
             Write-Host "No folder sharing detected in output" -ForegroundColor Yellow
         }
@@ -2049,7 +2050,7 @@ try {
             'Test-IsAdmin', 'Install-NetFx3WithElevation', 'Sync-WingetPackage',
             'Get-UserSelectionIndex', 'Get-EpicGamesLauncherExecutable', 'Get-UnrealEngineInstallDirectory',
             'Get-SyncThingExecutable', 'Ensure-SyncThingRunning', 'Invoke-WithLfsSkip', 'Get-QueLfsPointerFiles', 'Sync-QueLfsFiles',
-            'Configure-SyncThingFolders', 'Update-SyncThingDevices', 'Get-QueSyncThingPeerState', 'Get-QueSyncThingAcceptWaitSeconds', 'Wait-QueSyncThingAccept', 'Write-GitConfigFiles',
+            'Configure-SyncThingFolders', 'Update-SyncThingDevices', 'Get-QueSyncThingInfo', 'Get-QueSyncThingDevicesFromScript', 'Sync-QueSyncThingDevicesAfterMerge', 'Get-QueSyncThingPeerState', 'Get-QueSyncThingAcceptWaitSeconds', 'Wait-QueSyncThingAccept', 'Write-GitConfigFiles',
             'Write-UEGitConfigFiles', 'Install-AllDependencies', 'New-QueRepoScript',
             'Ensure-QueCloneOnWorkBranch', 'Resolve-QueCloneName', 'Get-QueLogin', 'Get-QueDefaultWorkBranch',
             'Initialize-QueForgeConfig', 'Get-QueCloneUrl', 'Import-QueWorkspaceForge', 'Expand-QueReadme', 'Write-QueTokenError',

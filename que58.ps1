@@ -1001,9 +1001,17 @@ function Update-SyncThingDevices {
     $LfsFolderId = "$ForgeRepo-lfs"
     $DepotFolderId = "$ForgeRepo-depot"
     $AllKnownDeviceIds = Invoke-SyncThingCli $SyncThingExe $SyncThingHome $GuiAddress $ApiKey -Args @("config", "devices", "list") -QuietErrors
+    # Devices asking to connect; adding one that is in the committed list is what accepting it in the SyncThing UI does
+    $PendingDevices = $null
+    try { $PendingDevices = Invoke-RestMethod -Uri "http://$GuiAddress/rest/cluster/pending/devices" -Headers @{ "X-API-Key" = $ApiKey } -TimeoutSec 5 -ErrorAction Stop } catch { }
     foreach ($DeviceId in $DeviceIds) {
         if ($DeviceId -and $AllKnownDeviceIds -notcontains $DeviceId) {
-            WG "Adding SyncThing peer: $DeviceId"
+            if ($PendingDevices -and $PendingDevices.$DeviceId) {
+                $PendingName = $PendingDevices.$DeviceId.name
+                WG "Accepting teammate's new SyncThing device: $DeviceId$(if ($PendingName) { " ($PendingName)" })"
+            } else {
+                WG "Adding SyncThing peer: $DeviceId"
+            }
             Invoke-SyncThingCli $SyncThingExe $SyncThingHome $GuiAddress $ApiKey -Args @(
                 "config"
                 "devices"
@@ -1034,6 +1042,38 @@ function Update-SyncThingDevices {
         }
     }
     WG "SyncThing devices configured successfully"
+}
+
+function Get-QueSyncThingInfo {
+    # The GUI address and API key of this workspace's SyncThing, or $null when it is not set up
+    param([string]$WorkspaceRoot)
+    $ApiKeyFile = Join-Path $WorkspaceRoot "env\syncthing\api.key"
+    $PortFile = Join-Path $WorkspaceRoot ".que\syncthing\gui.port"
+    if (-not (Test-Path $ApiKeyFile) -or -not (Test-Path $PortFile)) { return $null }
+    try { return @{ GuiAddress = "127.0.0.1:$((Get-Content $PortFile -Raw -ErrorAction Stop).Trim())"; ApiKey = (Read-SecureFile $ApiKeyFile) } } catch { return $null }
+}
+
+function Get-QueSyncThingDevicesFromScript {
+    # The device IDs committed in a project script's SyncThing block
+    param([string]$ScriptPath)
+    if (-not (Test-Path -LiteralPath $ScriptPath)) { return @() }
+    $Block = [regex]::Match((Get-Content -LiteralPath $ScriptPath -Raw), ('{0}QUE_SYNCTHING_BEGIN{0}([\s\S]*?){0}QUE_SYNCTHING_END{0}' -f @('###')))
+    if (-not $Block.Success) { return @() }
+    return @([regex]::Matches($Block.Groups[1].Value, '"([A-Z0-9]{7}(?:-[A-Z0-9]{7}){7})"') | ForEach-Object { $_.Groups[1].Value })
+}
+
+function Sync-QueSyncThingDevicesAfterMerge {
+    # que applies the committed device list when it starts. A merge can bring in a newcomer's device ID, so apply it now
+    # instead of at the next start: the newcomer is accepted without anyone clicking in SyncThing.
+    param([string]$CloneRoot)
+    $WorkspaceRoot = Find-QueWorkspace -StartPath $CloneRoot
+    if (-not $WorkspaceRoot) { return }
+    $NewDeviceIds = @(Get-QueSyncThingDevicesFromScript -ScriptPath (Join-Path $CloneRoot 'que-project.ps1') | Where-Object { @($script:SyncThingDevices) -notcontains $_ })
+    if ($NewDeviceIds.Count -eq 0) { return }
+    $SyncThingInfo = Get-QueSyncThingInfo -WorkspaceRoot $WorkspaceRoot
+    if (-not $SyncThingInfo) { return }
+    Update-SyncThingDevices -WorkspaceRoot $WorkspaceRoot -DeviceIds $NewDeviceIds -SyncThingInfo $SyncThingInfo
+    $script:SyncThingDevices = @(@($script:SyncThingDevices) + $NewDeviceIds | Where-Object { $_ } | Select-Object -Unique)
 }
 
 function Get-QueSyncThingPeerState {
@@ -2339,6 +2379,7 @@ function Invoke-QueImportCommand {
     }
     Invoke-QueMerge -CloneRoot $CloneRoot -Source ("origin/$SourceBranch") -Message ("que: import {0}" -f $SourceBranch) | Out-Null
     WG "Imported $SourceBranch into $CurrentBranch"
+    Sync-QueSyncThingDevicesAfterMerge -CloneRoot $CloneRoot
 }
 
 function Invoke-QueUpdateCommand {
@@ -2355,6 +2396,7 @@ function Invoke-QueUpdateCommand {
         Invoke-QueGit -WorkingDir $CloneRoot -GitArgs @("fetch", "origin", $script:QueMainBranch) | Out-Null
         Invoke-QueMerge -CloneRoot $CloneRoot -Source ("origin/$($script:QueMainBranch)") -Message ("que: merge origin/{0}" -f $script:QueMainBranch) | Out-Null
     }
+    Sync-QueSyncThingDevicesAfterMerge -CloneRoot $CloneRoot
     return $CurrentBranch
 }
 
