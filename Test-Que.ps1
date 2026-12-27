@@ -995,6 +995,9 @@ if (-not $Token) {
         # Fall back to the token git already stores for this forge (Windows Credential Manager), without prompting
         $PromptEnv = @{ GIT_TERMINAL_PROMPT = $env:GIT_TERMINAL_PROMPT; GCM_INTERACTIVE = $env:GCM_INTERACTIVE }
         $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
+        # On a UTF-8 console code page, Windows PowerShell 5.1 puts a BOM before piped input, which hides the protocol line
+        $SavedInputEncoding = $null
+        try { $SavedInputEncoding = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
         try {
             $CredLines = @("protocol=https`nhost=$($script:TestForgeHost)`n`n" | & git credential fill 2>$null)
             $StoredToken = ($CredLines | Where-Object { $_ -like 'password=*' } | Select-Object -First 1) -replace '^password=', ''
@@ -1006,6 +1009,7 @@ if (-not $Token) {
         catch { }
         finally {
             $env:GIT_TERMINAL_PROMPT = $PromptEnv.GIT_TERMINAL_PROMPT; $env:GCM_INTERACTIVE = $PromptEnv.GCM_INTERACTIVE
+            if ($SavedInputEncoding) { try { [Console]::InputEncoding = $SavedInputEncoding } catch { } }
             $StoredToken = $null; $CredLines = $null
         }
     }

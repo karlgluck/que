@@ -394,12 +394,20 @@ function Store-GitCredentials {
     # Stores Git credentials in Windows Credential Manager
     param([string]$Login, [string]$Token)
     $env:GCM_INTERACTIVE = "never"
-    @"
+    # Windows PowerShell 5.1 on a UTF-8 console code page puts a BOM before piped input, and git's credential
+    # protocol then sees no protocol field; a BOM-less input encoding keeps the first line intact
+    $SavedInputEncoding = $null
+    try { $SavedInputEncoding = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
+    try {
+        @"
 protocol=https
 host=$($script:QueForgeHost)
 username=$Login
 password=$Token
 "@  | git credential-manager store
+    } finally {
+        if ($SavedInputEncoding) { try { [Console]::InputEncoding = $SavedInputEncoding } catch { } }
+    }
 }
 
 function Test-ForgeToken {
