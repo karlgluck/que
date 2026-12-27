@@ -181,14 +181,27 @@ Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManage
 
 ## Management Commands
 
-Once your workspace is set up, launch the management terminal using `que-project.ps1`:
+Once your workspace is set up, launch the management terminal with the shortcut or `que-project.ps1`, then type `que <command>` (commands tab-complete):
 
-- **open** - Generate project files, build, and launch UE editor
+- **open** - Generate project files, build, and launch the editor
 - **build** - Build the editor target
-- **clean** - Delete intermediate files for full rebuild
-- **package** - Create standalone builds
+- **clean** - Delete intermediate files for a full rebuild
+- **package** - Package standalone client and server builds
 - **deps** - Install or repair prerequisites (MSVC toolchain, Unreal Engine)
-- **info** - Display workspace information
+- **info** - Show workspace and clone information
+- **syncthing** - Open the SyncThing web UI
+- **lfs** - Replace LFS pointer files with their content (shared store, SyncThing, origin)
+- **new [name]** - Create a new clone from origin/main on `que/<you>/<name>`
+- **clone [name]** - Duplicate the current clone's state onto `que/<you>/<name>`
+- **load <branch>** - Load `que/<you>/<branch>` or `que/<owner>/<branch>` into a clone
+- **import <branch>** - Merge a work branch into the current branch
+- **update** - Merge the latest origin/main into the current branch
+- **rename <branch>** - Rename the current work branch to `que/<you>/<branch>`
+- **reset** - Stash changes and reset to origin/main
+- **save** - Commit and back up the current branch
+- **publish [tag]** - Run the push checks, merge into main through a pull request, and tag it
+- **help** - Show the command list
+- **exit** - Close the QUE session
 
 ## Project Structure
 
@@ -209,6 +222,8 @@ workspace-root/
 ## How It Works
 
 **Git LFS + SyncThing:** Large binary files are stored in Git LFS but synchronized across team members using SyncThing instead of downloading from the git server. This provides faster syncing and reduces bandwidth costs. During initial clone, LFS pointer files are created but actual objects sync via SyncThing in the background.
+
+**A new machine and SyncThing:** nothing syncs until a teammate accepts the new machine in their SyncThing. On the first run que prints the device ID and the folders to accept and waits for it (15 minutes by default; press any key to skip, or set `QUE_SYNCTHING_ACCEPT_WAIT` in seconds, `0` for no wait). Once the new machine's device ID is committed to `que-project.ps1`, a teammate's next `que update` accepts it without any clicking.
 
 **Persistent SyncThing Port:** SyncThing uses a consistent port (stored in `.que/syncthing/gui.port`) to ensure the same instance is detected and reused across script runs.
 
