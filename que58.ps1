@@ -764,7 +764,16 @@ function Get-UserSelectionIndex {
 }
 
 function Get-EpicGamesLauncherExecutable {
+    # The launcher registers itself as the com.epicgames.launcher URL handler, which also finds the new per-user
+    # launcher (%LOCALAPPDATA%\Epic Games\Launcher); then the known install paths
+    try {
+        $OpenCommand = (Get-ItemProperty -LiteralPath 'Registry::HKEY_CLASSES_ROOT\com.epicgames.launcher\shell\open\command' -ErrorAction Stop).'(default)'
+        if ($OpenCommand -match '^\s*"([^"]+\.exe)"' -or $OpenCommand -match '^\s*(\S+\.exe)') {
+            if (Test-Path -LiteralPath $Matches[1]) { return $Matches[1] }
+        }
+    } catch { }
     $StandardPaths = @(
+        "$env:LOCALAPPDATA\Epic Games\Launcher\EpicGamesLauncher.exe",
         'C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe',
         'C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win32\EpicGamesLauncher.exe',
         'C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe'
@@ -1471,7 +1480,13 @@ function Install-AllDependencies {
         $LauncherPath = Get-EpicGamesLauncherExecutable
         if ($LauncherPath) {
             Write-Host "Launching Epic Games Launcher from: $LauncherPath" -ForegroundColor Gray
-            Start-Process $LauncherPath -ArgumentList "-openueversion=$QueUnrealEngineVersion"
+            if ($LauncherPath -like "$env:LOCALAPPDATA\*") {
+                # The new per-user launcher; nobody has checked that it still understands -openueversion
+                Start-Process $LauncherPath
+                WY "In the launcher, open the Unreal Engine tab and install Unreal Engine $QueUnrealEngineVersion"
+            } else {
+                Start-Process $LauncherPath -ArgumentList "-openueversion=$QueUnrealEngineVersion"
+            }
         } else {
             Write-Warning "Could not locate Epic Games Launcher executable"
             WY "Please open Epic Games Launcher manually and install Unreal Engine $QueUnrealEngineVersion"
