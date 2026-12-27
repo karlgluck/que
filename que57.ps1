@@ -34,6 +34,11 @@ $QueForgeHost = "github.com"
 # (Other constants will be dynamically substituted)
 ###QUE_CONSTANTS_END###
 
+# How long a first run waits for a teammate to accept this machine in SyncThing before pulling LFS files from origin.
+# 0 keeps the old behaviour (no wait). QUE_SYNCTHING_ACCEPT_WAIT (seconds) overrides it per session; non-interactive
+# sessions (agents, redirected input) don't wait unless it is set.
+$QueSyncThingAcceptWaitSeconds = 900
+
 # ----------------------------------------------------------------------------
 # GIT HOST - github.com or any Forgejo/Gitea server. Everything host-specific
 # is derived here; nothing else in the script names a host.
@@ -1031,6 +1036,78 @@ function Update-SyncThingDevices {
     WG "SyncThing devices configured successfully"
 }
 
+function Get-QueSyncThingPeerState {
+    # The devices a SyncThing folder is shared with (other than this one), which are connected now, and which have ever
+    # connected. A device that has never connected has not accepted this one yet.
+    param([string]$BaseUrl, [hashtable]$Headers, [string]$FolderId)
+    $MyId = (Invoke-RestMethod -Uri "$BaseUrl/system/status" -Headers $Headers -TimeoutSec 5 -ErrorAction Stop).myID
+    $Folder = Invoke-RestMethod -Uri "$BaseUrl/config/folders/$FolderId" -Headers $Headers -TimeoutSec 5 -ErrorAction Stop
+    $Peers = @(@($Folder.devices) | ForEach-Object { [string]$_.deviceID } | Where-Object { $_ -and $_ -ne $MyId })
+    $Connections = (Invoke-RestMethod -Uri "$BaseUrl/system/connections" -Headers $Headers -TimeoutSec 5 -ErrorAction Stop).connections
+    $Stats = Invoke-RestMethod -Uri "$BaseUrl/stats/device" -Headers $Headers -TimeoutSec 5 -ErrorAction Stop
+    $Connected = @($Peers | Where-Object { $Connections.$_ -and $Connections.$_.connected })
+    $EverSeen = @($Peers | Where-Object { $Seen = $Stats.$_; $Seen -and $Seen.lastSeen -and ([datetime]$Seen.lastSeen).Year -gt 1970 })
+    return @{ MyId = $MyId; Peers = $Peers; Connected = $Connected; EverSeen = $EverSeen }
+}
+
+function Get-QueSyncThingAcceptWaitSeconds {
+    if ($env:QUE_SYNCTHING_ACCEPT_WAIT -match '^\d+$') { return [int]$env:QUE_SYNCTHING_ACCEPT_WAIT }
+    try { if ([Console]::IsInputRedirected) { return 0 } } catch { return 0 }
+    return $QueSyncThingAcceptWaitSeconds
+}
+
+function Wait-QueSyncThingAccept {
+    # A new machine's SyncThing has nothing to sync from until a teammate accepts it in theirs. Prints what to forward to
+    # whoever is helping, then waits for a peer to connect and send its index. Returns $true once one has.
+    param([string]$BaseUrl, [hashtable]$Headers, [hashtable]$Peer, [string]$ForgeRepo)
+    $DeviceName = $null
+    try { $DeviceName = (Invoke-RestMethod -Uri "$BaseUrl/config/devices/$($Peer.MyId)" -Headers $Headers -TimeoutSec 5 -ErrorAction Stop).name } catch { }
+    $Labels = foreach ($Suffix in @('lfs', 'depot')) {
+        $Label = $null
+        try { $Label = (Invoke-RestMethod -Uri "$BaseUrl/config/folders/$ForgeRepo-$Suffix" -Headers $Headers -TimeoutSec 5 -ErrorAction Stop).label } catch { }
+        if ($Label) { $Label } else { "$ForgeRepo-$Suffix" }
+    }
+    # A fixed line an agent running que can detect
+    Write-Host "que: waiting for Syncthing accept, device $($Peer.MyId)"
+    WY "No teammate has accepted this machine in SyncThing yet, so there is nothing to sync LFS files from."
+    WY "Ask someone on the team to open SyncThing ('que syncthing') and:"
+    WY "  1. Accept the new device $($Peer.MyId)$(if ($DeviceName) { " ($DeviceName)" })"
+    WY "  2. Accept the shared folders: $($Labels -join ', ')"
+    $WaitSeconds = Get-QueSyncThingAcceptWaitSeconds
+    if ($WaitSeconds -le 0) {
+        WY "Not waiting for the accept; LFS files come from origin. After the accept, 'que lfs' fills in the rest from SyncThing."
+        return $false
+    }
+    WC "Waiting up to $([math]::Ceiling($WaitSeconds / 60)) minute(s) for the accept. Press any key to skip and use origin."
+    $StartTime = Get-Date
+    $Connected = @()
+    while (((Get-Date) - $StartTime).TotalSeconds -lt $WaitSeconds) {
+        try { if ([Console]::KeyAvailable) { [void][Console]::ReadKey($true); WY "Skipped; LFS files come from origin"; return $false } } catch { }
+        Start-Sleep -Seconds 3
+        try { $Connections = (Invoke-RestMethod -Uri "$BaseUrl/system/connections" -Headers $Headers -TimeoutSec 5 -ErrorAction Stop).connections } catch { WY "SyncThing API unavailable; LFS files come from origin"; return $false }
+        $Connected = @($Peer.Peers | Where-Object { $Connections.$_ -and $Connections.$_.connected })
+        if ($Connected.Count -gt 0) { break }
+    }
+    if ($Connected.Count -eq 0) {
+        WY "No accept after $([math]::Ceiling($WaitSeconds / 60)) minute(s); LFS files come from origin. 'que lfs' syncs once a teammate accepts."
+        return $false
+    }
+    WG "A teammate accepted this machine; waiting for their file list..."
+    # Until the peer's index arrives the folder looks in sync, so wait (briefly) for it
+    $Deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $Deadline) {
+        foreach ($Id in $Connected) {
+            try {
+                $Completion = Invoke-RestMethod -Uri "$BaseUrl/db/completion?folder=$ForgeRepo-lfs&device=$Id" -Headers $Headers -TimeoutSec 5 -ErrorAction Stop
+                if ($Completion.remoteState -eq 'valid') { return $true }
+            } catch { }
+        }
+        Start-Sleep -Seconds 1
+    }
+    WY "The teammate has not shared the LFS folder yet; continuing with what SyncThing has"
+    return $true
+}
+
 function Wait-ForSyncThingLfsSync {
     # Waits for SyncThing to sync the git-lfs folder with a progress bar
     param(
@@ -1075,6 +1152,21 @@ function Wait-ForSyncThingLfsSync {
     # Check if we need to wait at all
     $BaseUrl = "http://$GuiAddress/rest"
     $Headers = @{ "X-API-Key" = $ApiKey }
+
+    # With no peer connected the local SyncThing knows of no remote files, so "nothing needed" would look like "in sync"
+    $Peer = $null
+    try { $Peer = Get-QueSyncThingPeerState -BaseUrl $BaseUrl -Headers $Headers -FolderId $LfsFolderId } catch { }
+    if ($Peer -and $Peer.Peers.Count -eq 0) {
+        if (-not $Silent) { WY "The LFS folder is not shared with any teammate's SyncThing yet; LFS files come from origin" }
+        return $true
+    }
+    if ($Peer -and $Peer.Connected.Count -eq 0) {
+        if ($Peer.EverSeen.Count -gt 0 -or $Silent) {
+            if (-not $Silent) { WY "No teammate's SyncThing is online; LFS files not already here come from origin" }
+            return $false
+        }
+        if (-not (Wait-QueSyncThingAccept -BaseUrl $BaseUrl -Headers $Headers -Peer $Peer -ForgeRepo $ForgeRepo)) { return $false }
+    }
 
     try {
         # Get folder status to see if there are any out-of-sync items
