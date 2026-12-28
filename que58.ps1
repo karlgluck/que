@@ -342,6 +342,28 @@ function Read-SecureFile($Path) {
     return $plain
 }
 
+# Pipes text into a native program (git, git credential, ...) and returns @{ ExitCode; Output }. Windows
+# PowerShell 5.1 on a UTF-8 console code page (65001) puts a BOM before text piped to a native program, so its
+# first line arrives corrupted (git's credential protocol then sees no protocol field). The console input
+# encoding is set to UTF-8 without a BOM for the call and restored afterwards. Every pipe into a native program
+# goes through here; Test-Que fails on any other. -DiscardStderr drops stderr, otherwise it reaches the console.
+function Invoke-QueNativeWithInput {
+    param([Parameter(Mandatory = $true)][string]$Exe, [string[]]$Arguments = @(), [string]$InputText = '', [switch]$DiscardStderr)
+    $SavedInputEncoding = $null
+    try { $SavedInputEncoding = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
+    try {
+        if ($DiscardStderr) {
+            $Output = @($InputText | & $Exe @Arguments 2>$null) # que:native-pipe-ok
+        } else {
+            $Output = @($InputText | & $Exe @Arguments) # que:native-pipe-ok
+        }
+        $ExitCode = $LASTEXITCODE
+    } finally {
+        if ($SavedInputEncoding) { try { [Console]::InputEncoding = $SavedInputEncoding } catch { } }
+    }
+    return [pscustomobject]@{ ExitCode = $ExitCode; Output = @($Output | ForEach-Object { "$_" }) }
+}
+
 # Configure local git settings for a QUE clone
 function Set-QueGitConfig($UserInfo) {
     git config --local user.name $UserInfo.name
@@ -414,20 +436,9 @@ function Store-GitCredentials {
     # Stores Git credentials in Windows Credential Manager
     param([string]$Login, [string]$Token)
     $env:GCM_INTERACTIVE = "never"
-    # Windows PowerShell 5.1 on a UTF-8 console code page puts a BOM before piped input, and git's credential
-    # protocol then sees no protocol field; a BOM-less input encoding keeps the first line intact
-    $SavedInputEncoding = $null
-    try { $SavedInputEncoding = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
-    try {
-        @"
-protocol=https
-host=$($script:QueForgeHost)
-username=$Login
-password=$Token
-"@  | git credential-manager store
-    } finally {
-        if ($SavedInputEncoding) { try { [Console]::InputEncoding = $SavedInputEncoding } catch { } }
-    }
+    $CredentialText = "protocol=https`nhost=$($script:QueForgeHost)`nusername=$Login`npassword=$Token`n"
+    $null = Invoke-QueNativeWithInput -Exe "git" -Arguments @("credential-manager", "store") -InputText $CredentialText
+    $CredentialText = $null
 }
 
 function Test-ForgeToken {

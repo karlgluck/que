@@ -818,7 +818,7 @@ function Invoke-QueScriptWithInput {
         # Build the PowerShell command
         $Command = @"
 Set-Location '$WorkingDirectory'
-Get-Content '$InputFile' | & '$ScriptPath'
+Get-Content '$InputFile' | & '$ScriptPath' # que:native-pipe-ok (input to a PowerShell script, not a native program)
 "@
 
         # Execute
@@ -955,6 +955,61 @@ catch {
     Write-TestFailure "Git LFS is not installed or not accessible: $_" -ExitCode 3
 }
 
+# que's shared helpers the self-test also uses, loaded on their own so nothing else in the script runs yet
+Write-TestStep "Loading que's shared helpers"
+try {
+    $QueAst = [System.Management.Automation.Language.Parser]::ParseFile($script:QueScriptPath, [ref]$null, [ref]$null)
+    $QueHelperDefs = @($QueAst.FindAll({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+    foreach ($HelperName in @('Invoke-QueNativeWithInput')) {
+        $HelperDef = $QueHelperDefs | Where-Object { $_.Name -eq $HelperName } | Select-Object -First 1
+        if (-not $HelperDef) { throw "$HelperName not found in $($script:QueGeneratorName)" }
+        . ([scriptblock]::Create($HelperDef.Extent.Text))
+    }
+    Write-TestSuccess "Loaded Invoke-QueNativeWithInput from $($script:QueGeneratorName)"
+}
+catch {
+    Write-TestFailure "Could not load que's shared helpers: $_" -ExitCode 3
+}
+
+# Windows PowerShell 5.1 on a UTF-8 console puts a BOM before text piped to a native program. git hash-object
+# shows the exact bytes git received, so a stray BOM (or any other change) gives a different hash.
+Write-TestStep "Checking that text piped to git through que's helper arrives unchanged"
+$BomProbe = "que-bom-probe"
+$Sha1 = [System.Security.Cryptography.SHA1]::Create()
+$ExpectedHashes = foreach ($Tail in @('', "`n", "`r`n")) {
+    $Body = [System.Text.Encoding]::ASCII.GetBytes($BomProbe + $Tail)
+    $Blob = [byte[]]([System.Text.Encoding]::ASCII.GetBytes("blob $($Body.Length)`0") + $Body)
+    ($Sha1.ComputeHash($Blob) | ForEach-Object { $_.ToString('x2') }) -join ''
+}
+$Hashed = Invoke-QueNativeWithInput -Exe "git" -Arguments @("hash-object", "--stdin") -InputText $BomProbe
+if ($Hashed.ExitCode -ne 0 -or $ExpectedHashes -notcontains "$($Hashed.Output | Select-Object -First 1)") {
+    Write-TestFailure "git received different bytes than que piped (hash $($Hashed.Output -join ' '), exit $($Hashed.ExitCode)); is a BOM being added?" -ExitCode 3
+}
+# The same text piped without the helper shows whether this console would have added a BOM
+$RawHash = "$(@($BomProbe | & git hash-object --stdin) | Select-Object -First 1)" # que:native-pipe-ok (control for the check above)
+if ($ExpectedHashes -contains $RawHash) {
+    Write-TestSuccess "git received the piped text unchanged (this console adds no BOM even without the helper)"
+} else {
+    Write-TestSuccess "git received the piped text unchanged (without the helper this console would have added a BOM)"
+}
+
+Write-TestStep "Checking that every pipe into a native program goes through que's helper"
+$UnsafePipes = @()
+foreach ($PipeCheckPath in @($script:QueScriptPath, $PSCommandPath)) {
+    $LineNumber = 0
+    foreach ($Line in [System.IO.File]::ReadAllLines($PipeCheckPath)) {
+        $LineNumber++
+        if ($Line -match 'que:native-pipe-ok') { continue }
+        if ($Line -match '\|\s*&\s' -or $Line -match '\|\s*(git|winget|syncthing|ssh|cmd|clip)(\.exe)?(\s|$)') {
+            $UnsafePipes += "$(Split-Path $PipeCheckPath -Leaf):$LineNumber  $($Line.Trim())"
+        }
+    }
+}
+if ($UnsafePipes.Count -gt 0) {
+    Write-TestFailure "Text is piped into a native program without Invoke-QueNativeWithInput:`n$($UnsafePipes -join "`n")" -ExitCode 3
+}
+Write-TestSuccess "No pipe into a native program bypasses Invoke-QueNativeWithInput"
+
 Write-TestStep "Verifying SyncThing accessibility"
 # Try common locations for syncthing
 $syncthingFound = $false
@@ -995,13 +1050,10 @@ if (-not $Token) {
         # Fall back to the token git already stores for this forge (Windows Credential Manager), without prompting
         $PromptEnv = @{ GIT_TERMINAL_PROMPT = $env:GIT_TERMINAL_PROMPT; GCM_INTERACTIVE = $env:GCM_INTERACTIVE }
         $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
-        # On a UTF-8 console code page, Windows PowerShell 5.1 puts a BOM before piped input, which hides the protocol line
-        $SavedInputEncoding = $null
-        try { $SavedInputEncoding = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false } catch { }
         try {
-            $CredLines = @("protocol=https`nhost=$($script:TestForgeHost)`n`n" | & git credential fill 2>$null)
-            $StoredToken = ($CredLines | Where-Object { $_ -like 'password=*' } | Select-Object -First 1) -replace '^password=', ''
-            if ($LASTEXITCODE -eq 0 -and $StoredToken) {
+            $CredFill = Invoke-QueNativeWithInput -Exe "git" -Arguments @("credential", "fill") -InputText "protocol=https`nhost=$($script:TestForgeHost)`n`n" -DiscardStderr
+            $StoredToken = ($CredFill.Output | Where-Object { $_ -like 'password=*' } | Select-Object -First 1) -replace '^password=', ''
+            if ($CredFill.ExitCode -eq 0 -and $StoredToken) {
                 $Token = $StoredToken
                 Write-Host "Using the forge token git stores for $($script:TestForgeHost)" -ForegroundColor Gray
             }
@@ -1009,8 +1061,7 @@ if (-not $Token) {
         catch { }
         finally {
             $env:GIT_TERMINAL_PROMPT = $PromptEnv.GIT_TERMINAL_PROMPT; $env:GCM_INTERACTIVE = $PromptEnv.GCM_INTERACTIVE
-            if ($SavedInputEncoding) { try { [Console]::InputEncoding = $SavedInputEncoding } catch { } }
-            $StoredToken = $null; $CredLines = $null
+            $StoredToken = $null; $CredFill = $null
         }
     }
     if (-not $Token) {
@@ -1304,7 +1355,7 @@ try {
         # Get list of functions that were defined by the generator
         $FunctionsToRemove = @(
             'Find-QueWorkspace', 'Get-AvailableSyncThingPort', 'Get-SecureForgeToken',
-            'Set-SecureForgeToken', 'Store-GitCredentials', 'Test-ForgeToken',
+            'Set-SecureForgeToken', 'Store-GitCredentials', 'Invoke-QueNativeWithInput', 'Test-ForgeToken',
             'Get-NextCloneName', 'Find-UProjectFile', 'New-WindowsShortcut',
             'Test-IsAdmin', 'Install-NetFx3WithElevation', 'Sync-WingetPackage',
             'Get-UserSelectionIndex', 'Get-EpicGamesLauncherExecutable', 'Get-UnrealEngineInstallDirectory',
@@ -2045,7 +2096,7 @@ try {
         # Remove any previously loaded functions to avoid conflicts
         $FunctionsToRemove = @(
             'Find-QueWorkspace', 'Get-AvailableSyncThingPort', 'Get-SecureForgeToken',
-            'Set-SecureForgeToken', 'Store-GitCredentials', 'Test-ForgeToken',
+            'Set-SecureForgeToken', 'Store-GitCredentials', 'Invoke-QueNativeWithInput', 'Test-ForgeToken',
             'Get-NextCloneName', 'Find-UProjectFile', 'New-WindowsShortcut',
             'Test-IsAdmin', 'Install-NetFx3WithElevation', 'Sync-WingetPackage',
             'Get-UserSelectionIndex', 'Get-EpicGamesLauncherExecutable', 'Get-UnrealEngineInstallDirectory',
