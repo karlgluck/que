@@ -413,6 +413,7 @@ function Get-SecureForgeToken {
     $TokenFile = Join-Path $WorkspaceRoot "env\forge\token.dat"
     if (-not (Test-Path $TokenFile)) { return $null }
     try {
+        $ErrorActionPreference = 'Stop'
         return Read-SecureFile $TokenFile
     } catch {
         Write-Warning "Failed to decrypt token: $($_.Exception.Message)"
@@ -430,6 +431,55 @@ function Set-SecureForgeToken {
     $TokenFile = Join-Path $WorkspaceRoot "env\forge\token.dat"
     $SecureString = ConvertTo-SecureString $Token -AsPlainText -Force
     $SecureString | ConvertFrom-SecureString | Set-Content $TokenFile
+}
+
+# Returns the token (password) git's credential helper stores for the forge host, read without prompting, or $null
+function Get-QueStoredForgeCredential {
+    param([string]$ForgeHost = $script:QueForgeHost)
+    if (-not $ForgeHost) { return $null }
+    $SavedPromptEnv = @{ GIT_TERMINAL_PROMPT = $env:GIT_TERMINAL_PROMPT; GCM_INTERACTIVE = $env:GCM_INTERACTIVE }
+    $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
+    try {
+        $Fill = Invoke-QueNativeWithInput -Exe "git" -Arguments @("credential", "fill") -InputText "protocol=https`nhost=$ForgeHost`n`n" -DiscardStderr
+        if ($Fill.ExitCode -ne 0) { return $null }
+        $PasswordLine = $Fill.Output | Where-Object { $_ -like 'password=*' } | Select-Object -First 1
+        if ($PasswordLine) { return ($PasswordLine -replace '^password=', '') }
+        return $null
+    } catch {
+        return $null
+    } finally {
+        $env:GIT_TERMINAL_PROMPT = $SavedPromptEnv.GIT_TERMINAL_PROMPT; $env:GCM_INTERACTIVE = $SavedPromptEnv.GCM_INTERACTIVE
+        $Fill = $null
+    }
+}
+
+# Finds a working forge token for a workspace, trying in order: env\forge\token.dat, the QUE_FORGE_TOKEN
+# environment variable, then the credential git stores for the forge host (Windows Credential Manager). Each
+# one is checked with the forge. token.dat only works for the user and machine that wrote it, so when it is
+# missing, unreadable or rejected and a later source works, token.dat is rewritten with that token.
+# Returns @{ Token; UserInfo; Source } or $null.
+function Get-QueForgeToken {
+    param([string]$WorkspaceRoot)
+    $SourceNames = @{ file = "env\forge\token.dat"; env = "QUE_FORGE_TOKEN"; git = "the credential git stores for $($script:QueForgeHost)" }
+    foreach ($Source in @('file', 'env', 'git')) {
+        $Candidate = switch ($Source) {
+            'file' { if ($WorkspaceRoot) { Get-SecureForgeToken -WorkspaceRoot $WorkspaceRoot } }
+            'env'  { $env:QUE_FORGE_TOKEN }
+            'git'  { Get-QueStoredForgeCredential }
+        }
+        if (-not $Candidate) { continue }
+        $UserInfo = Test-ForgeToken -Token $Candidate
+        if (-not $UserInfo) {
+            WY "The $script:QueForgeLabel token from $($SourceNames[$Source]) was rejected"
+            continue
+        }
+        if ($Source -ne 'file' -and $WorkspaceRoot) {
+            WY "The token in env\forge\token.dat is missing or no longer works; using the one from $($SourceNames[$Source]) and saving it there"
+            Set-SecureForgeToken -Token $Candidate -WorkspaceRoot $WorkspaceRoot
+        }
+        return [pscustomobject]@{ Token = $Candidate; UserInfo = $UserInfo; Source = $Source }
+    }
+    return $null
 }
 
 function Store-GitCredentials {
@@ -1838,12 +1888,13 @@ function New-QueClone {
     $ForgeRepo = Get-Content "$WorkspaceRoot\.que\forge-repo"
     Import-QueWorkspaceForge $WorkspaceRoot
     if (-not $Token) {
-        $Token = Get-SecureForgeToken -WorkspaceRoot $WorkspaceRoot
-        $UserInfo = Test-ForgeToken -Token $Token
-        if (-not $UserInfo) {
-            Write-Error "Failed to authenticate with the stored token."
+        $FoundToken = Get-QueForgeToken -WorkspaceRoot $WorkspaceRoot
+        if (-not $FoundToken) {
+            Write-Error "No working $script:QueForgeLabel token: env\forge\token.dat, QUE_FORGE_TOKEN and the credential git stores for $($script:QueForgeHost) are missing or rejected."
             return
         }
+        $Token = $FoundToken.Token
+        $UserInfo = $FoundToken.UserInfo
     }
     if (-not $SyncThingInfo) {
         WC "Ensuring SyncThing is running..."
@@ -2233,8 +2284,14 @@ function Invoke-QuePrePushHook {
 
 function Invoke-QueForgeApi {
     param([string]$WorkspaceRoot, [string]$Method, [string]$Path, [object]$Body = $null)
-    $Token = Get-SecureForgeToken -WorkspaceRoot $WorkspaceRoot
-    if (-not $Token) { throw "No $script:QueForgeLabel token found in $WorkspaceRoot\env\forge." }
+    # Looked up (and checked with the forge) once per session and workspace
+    if (-not $script:QueForgeApiToken -or $script:QueForgeApiTokenRoot -ne $WorkspaceRoot) {
+        $FoundToken = Get-QueForgeToken -WorkspaceRoot $WorkspaceRoot
+        if (-not $FoundToken) { throw "No working $script:QueForgeLabel token: env\forge\token.dat, QUE_FORGE_TOKEN and the credential git stores for $($script:QueForgeHost) are missing or rejected." }
+        $script:QueForgeApiToken = $FoundToken.Token
+        $script:QueForgeApiTokenRoot = $WorkspaceRoot
+    }
+    $Token = $script:QueForgeApiToken
     $Params = @{
         Method = $Method
         Uri = "$script:QueApiBase$Path"

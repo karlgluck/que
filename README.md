@@ -172,6 +172,10 @@ Only the person who *creates* a project needs repository-creation rights; people
 2. Generate a new token with scopes `write:repository` and `read:user`; add `write:user` if you will create repositories with QUE (the person starting a project needs it, people joining do not)
 3. If the server requires two-factor auth, sign in on the website and enroll it first - tokens only work after that
 
+**Where QUE finds the token later**
+
+QUE keeps the token encrypted in `env\forge\token.dat`, which only the Windows user and machine that wrote it can read. When that file is missing, unreadable (for example a workspace copied from another machine) or its token is rejected, QUE uses the `QUE_FORGE_TOKEN` environment variable, then the credential git stores for the host in Windows Credential Manager, and saves the one that works back to `token.dat`.
+
 ## Testing QUE
 
 `Test-Que.ps1` runs QUE end to end: it creates a test repository on the git host, builds two workspaces with their own SyncThing instances in a temp folder, checks LFS, SyncThing sync and the work-branch commands, then deletes everything it made.
@@ -180,7 +184,7 @@ Only the person who *creates* a project needs repository-creation rights; people
 .\Test-Que.ps1 -QueScript .\que58.ps1 -ForgeHost forge.example.com -AutoApprove
 ```
 
-It needs a token that can create and delete repositories (GitHub: `repo`; Forgejo/Gitea: `write:repository` and `write:user`). It takes `-Token`, then `QUE_TEST_TOKEN`, then the token git already stores for the host in Windows Credential Manager, and only then prompts. The test repository is `test-que-demo-repo` under the token's account; with `-AutoApprove` an existing repository of that name is deleted first.
+It needs a token that can create and delete repositories (GitHub: `repo`; Forgejo/Gitea: `write:repository` and `write:user`). It takes `-Token`, then `QUE_TEST_TOKEN`, then `QUE_FORGE_TOKEN`, then the token git already stores for the host in Windows Credential Manager, and only then prompts. The test repository is `test-que-demo-repo` under the token's account; with `-AutoApprove` an existing repository of that name is deleted first.
 
 ## License
 

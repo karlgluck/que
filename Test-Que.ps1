@@ -41,9 +41,9 @@
 .PARAMETER Token
     Access token with repository-creation rights on the forge under test (GitHub: 'repo';
     Forgejo/Gitea: write:user + write:repository). If not provided, the script checks the
-    QUE_TEST_TOKEN environment variable, or prompts securely and saves the token to that
-    session variable for this PowerShell session. Before prompting it uses the token git stores
-    for the forge host (Windows Credential Manager), if there is one. -Token is accepted as an alias.
+    QUE_TEST_TOKEN and QUE_FORGE_TOKEN environment variables, then the token git stores for the
+    forge host (Windows Credential Manager), and only then prompts securely and saves the token to
+    QUE_TEST_TOKEN for this PowerShell session. -Token is accepted as an alias.
 
 .PARAMETER ForgeHost
     Forge under test: github.com (default) or a Forgejo/Gitea hostname. Also read from the
@@ -960,12 +960,12 @@ Write-TestStep "Loading que's shared helpers"
 try {
     $QueAst = [System.Management.Automation.Language.Parser]::ParseFile($script:QueScriptPath, [ref]$null, [ref]$null)
     $QueHelperDefs = @($QueAst.FindAll({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
-    foreach ($HelperName in @('Invoke-QueNativeWithInput')) {
+    foreach ($HelperName in @('Invoke-QueNativeWithInput', 'Get-QueStoredForgeCredential')) {
         $HelperDef = $QueHelperDefs | Where-Object { $_.Name -eq $HelperName } | Select-Object -First 1
         if (-not $HelperDef) { throw "$HelperName not found in $($script:QueGeneratorName)" }
         . ([scriptblock]::Create($HelperDef.Extent.Text))
     }
-    Write-TestSuccess "Loaded Invoke-QueNativeWithInput from $($script:QueGeneratorName)"
+    Write-TestSuccess "Loaded Invoke-QueNativeWithInput and Get-QueStoredForgeCredential from $($script:QueGeneratorName)"
 }
 catch {
     Write-TestFailure "Could not load que's shared helpers: $_" -ExitCode 3
@@ -1040,33 +1040,27 @@ if (-not $syncthingFound) {
 # Step 1.2: GitHub Token Acquisition
 Write-TestStep "Acquiring forge token"
 if (-not $Token) {
-    # Try to get token from environment variable
-    if (-not $env:QUE_TEST_TOKEN -and $env:QUE_TEST_TOKEN) { $env:QUE_TEST_TOKEN = $env:QUE_TEST_TOKEN }
-    if ($env:QUE_TEST_TOKEN) {
-        $Token = $env:QUE_TEST_TOKEN
-        Write-Host "Using forge token from environment variable QUE_TEST_TOKEN" -ForegroundColor Gray
-    }
-    else {
-        # Fall back to the token git already stores for this forge (Windows Credential Manager), without prompting
-        $PromptEnv = @{ GIT_TERMINAL_PROMPT = $env:GIT_TERMINAL_PROMPT; GCM_INTERACTIVE = $env:GCM_INTERACTIVE }
-        $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
-        try {
-            $CredFill = Invoke-QueNativeWithInput -Exe "git" -Arguments @("credential", "fill") -InputText "protocol=https`nhost=$($script:TestForgeHost)`n`n" -DiscardStderr
-            $StoredToken = ($CredFill.Output | Where-Object { $_ -like 'password=*' } | Select-Object -First 1) -replace '^password=', ''
-            if ($CredFill.ExitCode -eq 0 -and $StoredToken) {
-                $Token = $StoredToken
-                Write-Host "Using the forge token git stores for $($script:TestForgeHost)" -ForegroundColor Gray
-            }
-        }
-        catch { }
-        finally {
-            $env:GIT_TERMINAL_PROMPT = $PromptEnv.GIT_TERMINAL_PROMPT; $env:GCM_INTERACTIVE = $PromptEnv.GCM_INTERACTIVE
-            $StoredToken = $null; $CredFill = $null
+    # Environment variables: QUE_TEST_TOKEN, then QUE_FORGE_TOKEN (the variable que itself reads)
+    foreach ($TokenVar in @('QUE_TEST_TOKEN', 'QUE_FORGE_TOKEN')) {
+        $VarToken = [Environment]::GetEnvironmentVariable($TokenVar)
+        if ($VarToken) {
+            $Token = $VarToken
+            Write-Host "Using forge token from environment variable $TokenVar" -ForegroundColor Gray
+            break
         }
     }
     if (-not $Token) {
+        # The token git already stores for this forge (Windows Credential Manager), read the way que reads it
+        $StoredToken = Get-QueStoredForgeCredential -ForgeHost $script:TestForgeHost
+        if ($StoredToken) {
+            $Token = $StoredToken
+            Write-Host "Using the forge token git stores for $($script:TestForgeHost)" -ForegroundColor Gray
+        }
+        $StoredToken = $null
+    }
+    if (-not $Token) {
         if ($script:NonInteractive) {
-            Write-TestFailure "forge token must be provided using -Token or QUE_TEST_TOKEN when running in non-interactive mode" -ExitCode 3
+            Write-TestFailure "forge token must be provided using -Token, QUE_TEST_TOKEN, QUE_FORGE_TOKEN or a credential git stores for the host when running in non-interactive mode" -ExitCode 3
         }
         Write-Host "forge access token is required for testing." -ForegroundColor Yellow
         Write-Host "The token needs 'repo' permissions to create and delete repositories." -ForegroundColor Yellow
@@ -1311,6 +1305,31 @@ try {
         # Store workspace path for later phases
         $script:TestResults.Workspace1Path = $Workspace1Path
 
+        # token.dat only decrypts for the user and machine that wrote it; que must fall back to the credential git
+        # stores and rewrite the file. Later phases then use the rewritten file for their forge calls.
+        Write-TestStep "Recovering from an unreadable env\forge\token.dat"
+        $TokenDatPath = Join-Path $Workspace1Path "env\forge\token.dat"
+        Set-Content -Path $TokenDatPath -Value "not-a-protected-string"
+        $SavedForgeTokenVar = $env:QUE_FORGE_TOKEN
+        $env:QUE_FORGE_TOKEN = $null
+        try {
+            $Recovered = Get-QueForgeToken -WorkspaceRoot $Workspace1Path 3>$null
+        } finally {
+            $env:QUE_FORGE_TOKEN = $SavedForgeTokenVar
+        }
+        if (-not $Recovered) {
+            Write-TestFailure "Get-QueForgeToken found no working token after token.dat was corrupted (is a credential for $($script:TestForgeHost) stored in git?)"
+        }
+        if ($Recovered.Source -ne 'git') {
+            Write-TestFailure "Expected the token from git's stored credential, got source '$($Recovered.Source)'"
+        }
+        $Rewritten = Get-SecureForgeToken -WorkspaceRoot $Workspace1Path
+        if (-not $Rewritten -or -not (Test-ForgeToken -Token $Rewritten)) {
+            Write-TestFailure "token.dat was not rewritten with a working token"
+        }
+        $Rewritten = $null; $Recovered = $null
+        Write-TestSuccess "que recovered the forge token from git's stored credential and rewrote token.dat"
+
         Write-TestSuccess "First workspace created successfully"
     }
 }
@@ -1355,7 +1374,7 @@ try {
         # Get list of functions that were defined by the generator
         $FunctionsToRemove = @(
             'Find-QueWorkspace', 'Get-AvailableSyncThingPort', 'Get-SecureForgeToken',
-            'Set-SecureForgeToken', 'Store-GitCredentials', 'Invoke-QueNativeWithInput', 'Test-ForgeToken',
+            'Set-SecureForgeToken', 'Store-GitCredentials', 'Invoke-QueNativeWithInput', 'Get-QueStoredForgeCredential', 'Get-QueForgeToken', 'Test-ForgeToken',
             'Get-NextCloneName', 'Find-UProjectFile', 'New-WindowsShortcut',
             'Test-IsAdmin', 'Install-NetFx3WithElevation', 'Sync-WingetPackage',
             'Get-UserSelectionIndex', 'Get-EpicGamesLauncherExecutable', 'Get-UnrealEngineInstallDirectory',
@@ -2096,7 +2115,7 @@ try {
         # Remove any previously loaded functions to avoid conflicts
         $FunctionsToRemove = @(
             'Find-QueWorkspace', 'Get-AvailableSyncThingPort', 'Get-SecureForgeToken',
-            'Set-SecureForgeToken', 'Store-GitCredentials', 'Invoke-QueNativeWithInput', 'Test-ForgeToken',
+            'Set-SecureForgeToken', 'Store-GitCredentials', 'Invoke-QueNativeWithInput', 'Get-QueStoredForgeCredential', 'Get-QueForgeToken', 'Test-ForgeToken',
             'Get-NextCloneName', 'Find-UProjectFile', 'New-WindowsShortcut',
             'Test-IsAdmin', 'Install-NetFx3WithElevation', 'Sync-WingetPackage',
             'Get-UserSelectionIndex', 'Get-EpicGamesLauncherExecutable', 'Get-UnrealEngineInstallDirectory',
