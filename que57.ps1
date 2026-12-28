@@ -435,12 +435,13 @@ function Set-SecureForgeToken {
 
 # Returns the token (password) git's credential helper stores for the forge host, read without prompting, or $null
 function Get-QueStoredForgeCredential {
-    param([string]$ForgeHost = $script:QueForgeHost)
+    param([string]$ForgeHost = $script:QueForgeHost, [string]$Login = '')
     if (-not $ForgeHost) { return $null }
     $SavedPromptEnv = @{ GIT_TERMINAL_PROMPT = $env:GIT_TERMINAL_PROMPT; GCM_INTERACTIVE = $env:GCM_INTERACTIVE }
     $env:GIT_TERMINAL_PROMPT = '0'; $env:GCM_INTERACTIVE = 'never'
     try {
-        $Fill = Invoke-QueNativeWithInput -Exe "git" -Arguments @("credential", "fill") -InputText "protocol=https`nhost=$ForgeHost`n`n" -DiscardStderr
+        $Query = "protocol=https`nhost=$ForgeHost`n" + $(if ($Login) { "username=$Login`n" } else { '' }) + "`n"
+        $Fill = Invoke-QueNativeWithInput -Exe "git" -Arguments @("credential", "fill") -InputText $Query -DiscardStderr
         if ($Fill.ExitCode -ne 0) { return $null }
         $PasswordLine = $Fill.Output | Where-Object { $_ -like 'password=*' } | Select-Object -First 1
         if ($PasswordLine) { return ($PasswordLine -replace '^password=', '') }
@@ -487,8 +488,13 @@ function Store-GitCredentials {
     param([string]$Login, [string]$Token)
     $env:GCM_INTERACTIVE = "never"
     $CredentialText = "protocol=https`nhost=$($script:QueForgeHost)`nusername=$Login`npassword=$Token`n"
-    $null = Invoke-QueNativeWithInput -Exe "git" -Arguments @("credential-manager", "store") -InputText $CredentialText
+    $Stored = Invoke-QueNativeWithInput -Exe "git" -Arguments @("credential-manager", "store") -InputText $CredentialText
     $CredentialText = $null
+    # Read it back: a failed store is otherwise silent until git asks for a password on the first push
+    if ($Stored.ExitCode -ne 0 -or (Get-QueStoredForgeCredential -Login $Login) -ne $Token) {
+        WR "Could not save the $script:QueForgeLabel token in Windows Credential Manager (git credential-manager store exit $($Stored.ExitCode))."
+        WY "git may ask for your login on the first push; enter $Login and the token."
+    }
 }
 
 function Test-ForgeToken {
@@ -778,13 +784,13 @@ function Install-NetFx3WithElevation {
 }
 
 function Sync-WingetPackage {
-    # Installs or updates a package using winget with retry logic (3 attempts)
+    # Installs a package using winget with retry logic (3 attempts). Returns installed, reboot or failed.
     param([string]$PackageName, [string]$PackageParameters = '', [string]$Version = '')
     WC "Ensuring $PackageName is installed..."
     $ListOutput = & winget list --id $PackageName --exact --accept-source-agreements 2>&1
     if ($LASTEXITCODE -eq 0 -and (($ListOutput -join "`n") -match [regex]::Escape($PackageName))) {
         WG "$PackageName is already installed"
-        return
+        return 'installed'
     }
     $MaxAttempts = 3
     for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
@@ -800,18 +806,19 @@ function Sync-WingetPackage {
         if ($LASTEXITCODE -eq 0) {
             WG "$PackageName installed successfully"
             $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-            return
+            return 'installed'
         }
         if ($LASTEXITCODE -in @(350, 1604, 1614, 1641, 3010)) {
-            Write-Warning "Installation requires a reboot. Please restart your computer and run this script again."
-            return
+            WY "$PackageName needs a reboot to finish installing. Restart your computer and run this script again."
+            return 'reboot'
         }
         if ($Attempt -lt $MaxAttempts) {
             Write-Warning "Installation attempt $Attempt failed. Retrying..."
             Start-Sleep -Seconds 2
         }
     }
-    Write-Error "Failed to install $PackageName after $MaxAttempts attempts"
+    WR "Failed to install $PackageName after $MaxAttempts attempts"
+    return 'failed'
 }
 
 function Get-UserSelectionIndex {
@@ -1064,7 +1071,46 @@ function Configure-SyncThingFolders {
         "--label=$DepotLabel"
         "--path=$DepotPath"
     )
-    WG "SyncThing folders configured successfully"
+    $Problems = @(Get-QueSyncThingConfigProblems -WorkspaceRoot $WorkspaceRoot -SyncThingInfo $SyncThingInfo)
+    Write-QueSyncThingConfigResult -SuccessText "SyncThing folders configured successfully" -Problems $Problems
+}
+
+# Reads SyncThing's live configuration and lists what is missing: the workspace's two folders, and each given device
+# with both folders shared to it. Returns problem strings; none means everything is in place.
+function Get-QueSyncThingConfigProblems {
+    param([string]$WorkspaceRoot, [hashtable]$SyncThingInfo, [string[]]$DeviceIds = @())
+    $ForgeRepo = Get-Content "$WorkspaceRoot\.que\forge-repo"
+    $Headers = @{ "X-API-Key" = $SyncThingInfo.ApiKey }
+    $Base = "http://$($SyncThingInfo.GuiAddress)/rest/config"
+    try {
+        # Piped through ForEach-Object: Windows PowerShell 5.1 returns a JSON array as one object
+        $Folders = @(Invoke-RestMethod -Uri "$Base/folders" -Headers $Headers -TimeoutSec 10 -ErrorAction Stop | ForEach-Object { $_ })
+        $Devices = @(Invoke-RestMethod -Uri "$Base/devices" -Headers $Headers -TimeoutSec 10 -ErrorAction Stop | ForEach-Object { $_ })
+    } catch {
+        return @("could not read SyncThing's configuration at $($SyncThingInfo.GuiAddress): $($_.Exception.Message)")
+    }
+    $KnownDeviceIds = @($Devices | ForEach-Object { $_.deviceID })
+    $Problems = @()
+    foreach ($DeviceId in @($DeviceIds | Where-Object { $_ })) {
+        if ($KnownDeviceIds -notcontains $DeviceId) { $Problems += "device $DeviceId was not added" }
+    }
+    foreach ($FolderId in @("$ForgeRepo-lfs", "$ForgeRepo-depot")) {
+        $Folder = $Folders | Where-Object { $_.id -eq $FolderId } | Select-Object -First 1
+        if (-not $Folder) { $Problems += "folder $FolderId is missing"; continue }
+        $SharedWith = @($Folder.devices | ForEach-Object { $_.deviceID })
+        foreach ($DeviceId in @($DeviceIds | Where-Object { $_ })) {
+            if ($SharedWith -notcontains $DeviceId) { $Problems += "folder $FolderId is not shared with $DeviceId" }
+        }
+    }
+    return $Problems
+}
+
+function Write-QueSyncThingConfigResult {
+    param([string]$SuccessText, [string[]]$Problems)
+    if (@($Problems).Count -eq 0) { WG $SuccessText; return }
+    WR "SyncThing is not fully configured:"
+    foreach ($Problem in $Problems) { WR "  - $Problem" }
+    WY "LFS files come from origin until this is fixed. Start que again to retry, or check the SyncThing UI (que syncthing)."
 }
 
 function Update-SyncThingDevices {
@@ -1126,7 +1172,8 @@ function Update-SyncThingDevices {
             Write-Host "Device $DeviceId already configured, skipping" -ForegroundColor Gray
         }
     }
-    WG "SyncThing devices configured successfully"
+    $Problems = @(Get-QueSyncThingConfigProblems -WorkspaceRoot $WorkspaceRoot -SyncThingInfo $SyncThingInfo -DeviceIds $DeviceIds)
+    Write-QueSyncThingConfigResult -SuccessText "SyncThing devices configured successfully" -Problems $Problems
 }
 
 function Get-QueSyncThingInfo {
@@ -1502,6 +1549,7 @@ function Install-AllDependencies {
         $null = git lfs version 2>&1
         if ($LASTEXITCODE -ne 0) { $ElevatedPackages += @{ Id = 'GitHub.GitLFS' } }
     }
+    $DependencyProblems = @()
     $Missing = @($ElevatedPackages | Where-Object { -not (Test-WingetPackageInstalled $_.Id) })
     $NeedNetFx3 = -not (Test-NetFx3Enabled)
     # winget skips Build Tools when any version is installed, so also check an existing install has this engine's MSVC
@@ -1510,7 +1558,10 @@ function Install-AllDependencies {
     if ($Missing.Count -eq 0 -and -not $NeedNetFx3 -and -not $NeedMsvc) {
         WG "All machine-level prerequisites are already installed"
     } elseif (Test-IsAdmin) {
-        foreach ($Pkg in $Missing) { Sync-WingetPackage -PackageName $Pkg.Id -Version "$($Pkg.Version)" -PackageParameters "$($Pkg.Override)" }
+        foreach ($Pkg in $Missing) {
+            $Result = Sync-WingetPackage -PackageName $Pkg.Id -Version "$($Pkg.Version)" -PackageParameters "$($Pkg.Override)"
+            if ($Result -ne 'installed') { $DependencyProblems += "$($Pkg.Id) ($Result)" }
+        }
         if ($NeedNetFx3) { Install-NetFx3WithElevation | Out-Null }
         if ($NeedMsvc) { Repair-QueBuildTools -InstallPath $BuildToolsPath -Components $MsvcComponents | Out-Null }
     } else {
@@ -1521,7 +1572,7 @@ function Install-AllDependencies {
             "function $_ {`n$((Get-Item "function:$_").ScriptBlock)`n}"
         }
         $Steps = @()
-        foreach ($Pkg in $Missing) { $Steps += "Sync-WingetPackage -PackageName '$($Pkg.Id)' -Version '$($Pkg.Version)' -PackageParameters '$($Pkg.Override)'; if (-not (Test-WingetPackageInstalled '$($Pkg.Id)')) { `$Failed++ }" }
+        foreach ($Pkg in $Missing) { $Steps += "`$null = Sync-WingetPackage -PackageName '$($Pkg.Id)' -Version '$($Pkg.Version)' -PackageParameters '$($Pkg.Override)'; if (-not (Test-WingetPackageInstalled '$($Pkg.Id)')) { `$Failed++ }" }
         if ($NeedMsvc) { $Steps += "if (-not (Repair-QueBuildTools -InstallPath '$BuildToolsPath' -Components @('$($MsvcComponents -join "', '")'))) { `$Failed++ }" }
         if ($NeedNetFx3) { $Steps += "try { WY 'Enabling .NET Framework 3.5...'; Enable-WindowsOptionalFeature -Online -FeatureName 'NetFx3' -All -NoRestart -ErrorAction Stop | Out-Null; WG '.NET Framework 3.5 enabled' } catch { Write-Warning `$_.Exception.Message; `$Failed++ }" }
         $ElevatedScript = (@('$ErrorActionPreference = "Continue"', '$Failed = 0') + $Helpers + $Steps + @(
@@ -1536,16 +1587,27 @@ function Install-AllDependencies {
         }
         if ($Process.ExitCode -ne 0) {
             Write-Warning "$($Process.ExitCode) prerequisite install(s) failed or the elevation was declined. Continuing; run setup again to retry."
+            $DependencyProblems += @($Missing | Where-Object { -not (Test-WingetPackageInstalled $_.Id) } | ForEach-Object { "$($_.Id) (not installed)" })
+            if ($DependencyProblems.Count -eq 0) { $DependencyProblems += "$($Process.ExitCode) elevated install step(s) failed" }
         }
         $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
     }
     if (Get-Command git -ErrorAction SilentlyContinue) {
         git lfs install 2>&1 | Out-Null
         $null = git lfs version 2>&1
-        if ($LASTEXITCODE -ne 0) { Sync-WingetPackage -PackageName 'GitHub.GitLFS' }
+        if ($LASTEXITCODE -ne 0) {
+            $Result = Sync-WingetPackage -PackageName 'GitHub.GitLFS'
+            if ($Result -ne 'installed') { $DependencyProblems += "GitHub.GitLFS ($Result)" }
+        }
     }
-    Sync-WingetPackage -PackageName 'Syncthing.Syncthing'
-    WG "`nDependencies installed successfully"
+    $Result = Sync-WingetPackage -PackageName 'Syncthing.Syncthing'
+    if ($Result -ne 'installed') { $DependencyProblems += "Syncthing.Syncthing ($Result)" }
+    if ($DependencyProblems.Count -eq 0) {
+        WG "`nDependencies installed successfully"
+    } else {
+        WR "`nSome dependencies are not installed: $($DependencyProblems -join ', ')"
+        WY "Setup continues; run 'que deps' (or this script again) to retry."
+    }
     WC "`nChecking Unreal Engine $QueUnrealEngineVersion installation..."
     $UEInstallPath = Get-UnrealEngineInstallDirectory -EngineVersion $QueUnrealEngineVersion
     if ($UEInstallPath) {

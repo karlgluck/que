@@ -1305,6 +1305,12 @@ try {
         # Store workspace path for later phases
         $script:TestResults.Workspace1Path = $Workspace1Path
 
+        Write-TestStep "Checking the first clone left the forge credential in Windows Credential Manager"
+        if ((Get-QueStoredForgeCredential -ForgeHost $script:TestForgeHost -Login $TestUser.login) -ne $Token) {
+            Write-TestFailure "git's credential manager does not return the forge token for $($TestUser.login)@$($script:TestForgeHost)"
+        }
+        Write-TestSuccess "git returns the forge token for $($TestUser.login)@$($script:TestForgeHost)"
+
         # token.dat only decrypts for the user and machine that wrote it; que must fall back to the credential git
         # stores and rewrite the file. Later phases then use the rewritten file for their forge calls.
         Write-TestStep "Recovering from an unreadable env\forge\token.dat"
@@ -1379,7 +1385,7 @@ try {
             'Test-IsAdmin', 'Install-NetFx3WithElevation', 'Sync-WingetPackage',
             'Get-UserSelectionIndex', 'Get-EpicGamesLauncherExecutable', 'Get-UnrealEngineInstallDirectory',
             'Get-SyncThingExecutable', 'Ensure-SyncThingRunning', 'Invoke-WithLfsSkip', 'Get-QueLfsPointerFiles', 'Sync-QueLfsFiles',
-            'Configure-SyncThingFolders', 'Update-SyncThingDevices', 'Get-QueSyncThingInfo', 'Get-QueSyncThingDevicesFromScript', 'Sync-QueSyncThingDevicesAfterMerge', 'Get-QueSyncThingPeerState', 'Get-QueSyncThingAcceptWaitSeconds', 'Wait-QueSyncThingAccept', 'Write-GitConfigFiles',
+            'Configure-SyncThingFolders', 'Update-SyncThingDevices', 'Get-QueSyncThingConfigProblems', 'Write-QueSyncThingConfigResult', 'Get-QueSyncThingInfo', 'Get-QueSyncThingDevicesFromScript', 'Sync-QueSyncThingDevicesAfterMerge', 'Get-QueSyncThingPeerState', 'Get-QueSyncThingAcceptWaitSeconds', 'Wait-QueSyncThingAccept', 'Write-GitConfigFiles',
             'Write-UEGitConfigFiles', 'Install-AllDependencies', 'New-QueRepoScript',
             'Ensure-QueCloneOnWorkBranch', 'Resolve-QueCloneName', 'Get-QueLogin', 'Get-QueDefaultWorkBranch',
             'Initialize-QueForgeConfig', 'Get-QueCloneUrl', 'Import-QueWorkspaceForge', 'Expand-QueReadme', 'Write-QueTokenError',
@@ -1780,6 +1786,30 @@ try {
 
         Pop-Location
 
+        # State, not log lines: read SyncThing's live configuration with que's own check
+        Write-TestStep "Checking SyncThing's live configuration (folders, peer, sharing)"
+        $StInfo1 = Get-QueSyncThingInfo -WorkspaceRoot $script:TestResults.Workspace1Path
+        $StInfo2 = Get-QueSyncThingInfo -WorkspaceRoot $script:TestResults.Workspace2Path
+        if (-not $StInfo1 -or -not $StInfo2) { Write-TestFailure "Could not read the SyncThing API key or port of a test workspace" }
+        $StDevice2 = (Invoke-RestMethod -Uri "http://$($StInfo2.GuiAddress)/rest/system/status" -Headers @{ 'X-API-Key' = $StInfo2.ApiKey } -TimeoutSec 10 -ErrorAction Stop).myID
+        $StProblems = @(Get-QueSyncThingConfigProblems -WorkspaceRoot $script:TestResults.Workspace1Path -SyncThingInfo $StInfo1 -DeviceIds @($StDevice2))
+        $StProblems += @(Get-QueSyncThingConfigProblems -WorkspaceRoot $script:TestResults.Workspace2Path -SyncThingInfo $StInfo2 | ForEach-Object { "workspace 2: $_" })
+        if ($StProblems.Count -gt 0) {
+            Write-TestFailure "SyncThing configuration is incomplete:`n$($StProblems -join "`n")"
+        }
+        Write-TestSuccess "Both workspaces have both folders; workspace 1 has workspace 2's device and shares both folders with it"
+
+        Write-TestStep "A failed SyncThing configuration is reported as a failure"
+        $BadStInfo = @{ GuiAddress = $StInfo1.GuiAddress; ApiKey = 'not-the-api-key' }
+        $BadStOutput = (@(Configure-SyncThingFolders -WorkspaceRoot $script:TestResults.Workspace1Path -SyncThingInfo $BadStInfo 6>&1 2>$null) | ForEach-Object { "$_" }) -join "`n"
+        if ($BadStOutput -match 'configured successfully') {
+            Write-TestFailure "que reported success with a wrong SyncThing API key:`n$BadStOutput"
+        }
+        if ($BadStOutput -notmatch 'SyncThing is not fully configured') {
+            Write-TestFailure "que did not report the SyncThing failure with a wrong API key:`n$BadStOutput"
+        }
+        Write-TestSuccess "With a wrong API key que reports 'SyncThing is not fully configured' instead of success"
+
         Write-TestSuccess "SyncThing peer auto-addition test completed"
     }
 }
@@ -2120,7 +2150,7 @@ try {
             'Test-IsAdmin', 'Install-NetFx3WithElevation', 'Sync-WingetPackage',
             'Get-UserSelectionIndex', 'Get-EpicGamesLauncherExecutable', 'Get-UnrealEngineInstallDirectory',
             'Get-SyncThingExecutable', 'Ensure-SyncThingRunning', 'Invoke-WithLfsSkip', 'Get-QueLfsPointerFiles', 'Sync-QueLfsFiles',
-            'Configure-SyncThingFolders', 'Update-SyncThingDevices', 'Get-QueSyncThingInfo', 'Get-QueSyncThingDevicesFromScript', 'Sync-QueSyncThingDevicesAfterMerge', 'Get-QueSyncThingPeerState', 'Get-QueSyncThingAcceptWaitSeconds', 'Wait-QueSyncThingAccept', 'Write-GitConfigFiles',
+            'Configure-SyncThingFolders', 'Update-SyncThingDevices', 'Get-QueSyncThingConfigProblems', 'Write-QueSyncThingConfigResult', 'Get-QueSyncThingInfo', 'Get-QueSyncThingDevicesFromScript', 'Sync-QueSyncThingDevicesAfterMerge', 'Get-QueSyncThingPeerState', 'Get-QueSyncThingAcceptWaitSeconds', 'Wait-QueSyncThingAccept', 'Write-GitConfigFiles',
             'Write-UEGitConfigFiles', 'Install-AllDependencies', 'New-QueRepoScript',
             'Ensure-QueCloneOnWorkBranch', 'Resolve-QueCloneName', 'Get-QueLogin', 'Get-QueDefaultWorkBranch',
             'Initialize-QueForgeConfig', 'Get-QueCloneUrl', 'Import-QueWorkspaceForge', 'Expand-QueReadme', 'Write-QueTokenError',
